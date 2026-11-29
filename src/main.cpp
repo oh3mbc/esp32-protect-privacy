@@ -42,6 +42,7 @@ const int FACTORY_RESET_BUTTON_PIN    = 0;     // BOOT button on NodeMCU-32S
 const unsigned long CHECK_INTERVAL_MS = 5000; // 5 seconds between inquiries
 const int AWAY_THRESHOLD              = 4;    // 4 misses (~60-100s) -> privacy OFF
 const unsigned long FACTORY_RESET_HOLD_MS = 5000;
+const unsigned long BOOT_DOUBLE_CLICK_MS = 500;
 
 int currentState = -1;
 int missCount    = 0;
@@ -52,11 +53,17 @@ unsigned long statusLedBlinkStartedAt = 0;
 unsigned long factoryResetButtonPressedAt = 0;
 bool factoryResetButtonTiming = false;
 bool factoryResetButtonHandled = false;
+bool factoryResetButtonWasPressed = false;
+unsigned long bootDoubleClickFirstAt = 0;
+uint8_t bootDoubleClickCount = 0;
+bool manualPrivacyOverride = false;
+bool manualPrivacyEnabled = false;
 
 String formatBluetoothMac(const uint8_t macAddress[6]);
 bool normalizeBluetoothMacs(const String& values, String& normalized);
 String cameraIdsNotIn(const String& candidates, const String& retainedIds);
 bool setCameraPrivacy(const String& cameraIds, bool enable);
+bool setFullPrivacy(bool enable);
 bool processPendingCameraUnblocks();
 
 void updateStatusLed() {
@@ -143,17 +150,73 @@ bool performFactoryReset(String& failureReason) {
   return true;
 }
 
-void pollFactoryResetButton() {
-  updateStatusLed();
-  if (digitalRead(FACTORY_RESET_BUTTON_PIN) != LOW) {
-    factoryResetButtonTiming = false;
-    factoryResetButtonHandled = false;
+void handleBootDoubleClick() {
+  if (manualPrivacyOverride) {
+    currentState = manualPrivacyEnabled ? 1 : 0;
+    missCount = 0;
+  } else if (settings.cameraIds.length() == 0) {
+    Serial.println("Could not toggle privacy: no cameras are configured");
     return;
   }
 
-  if (!factoryResetButtonTiming) {
+  bool nextPrivacyState = manualPrivacyOverride
+    ? !manualPrivacyEnabled
+    : true;
+
+  if (!setFullPrivacy(nextPrivacyState)) {
+    Serial.printf("Could not %s camera privacy with BOOT double click\n",
+                  nextPrivacyState ? "enable" : "disable");
+    return;
+  }
+
+  manualPrivacyOverride = true;
+  manualPrivacyEnabled = nextPrivacyState;
+  currentState = nextPrivacyState ? 1 : 0;
+  missCount = 0;
+  Serial.printf("Privacy %s by BOOT double click\n",
+                nextPrivacyState ? "enabled" : "disabled");
+}
+
+void pollFactoryResetButton() {
+  updateStatusLed();
+  bool buttonPressed = digitalRead(FACTORY_RESET_BUTTON_PIN) == LOW;
+
+  if (!buttonPressed) {
+    if (factoryResetButtonWasPressed &&
+        millis() - factoryResetButtonPressedAt < FACTORY_RESET_HOLD_MS &&
+        !factoryResetButtonHandled) {
+      if (bootDoubleClickCount == 0) {
+        bootDoubleClickFirstAt = millis();
+      }
+      bootDoubleClickCount++;
+      if (bootDoubleClickCount == 2 &&
+          millis() - bootDoubleClickFirstAt <= BOOT_DOUBLE_CLICK_MS) {
+        bootDoubleClickCount = 0;
+        bootDoubleClickFirstAt = 0;
+        handleBootDoubleClick();
+      } else if (bootDoubleClickCount > 1) {
+        bootDoubleClickCount = 0;
+        bootDoubleClickFirstAt = 0;
+      }
+    }
+
+    factoryResetButtonWasPressed = false;
+    factoryResetButtonTiming = false;
+    factoryResetButtonHandled = false;
+
+    if (bootDoubleClickCount == 1 &&
+        millis() - bootDoubleClickFirstAt > BOOT_DOUBLE_CLICK_MS) {
+      bootDoubleClickCount = 0;
+      bootDoubleClickFirstAt = 0;
+    }
+    return;
+  }
+
+  if (!factoryResetButtonWasPressed) {
+    factoryResetButtonWasPressed = true;
     factoryResetButtonTiming = true;
     factoryResetButtonPressedAt = millis();
+    factoryResetButtonHandled = false;
   }
   if (factoryResetButtonHandled ||
       millis() - factoryResetButtonPressedAt < FACTORY_RESET_HOLD_MS) {
@@ -1860,7 +1923,10 @@ void loop() {
     }
   }
 
-  if (settings.cameraIds.length() == 0) {
+  if (manualPrivacyOverride) {
+    currentState = manualPrivacyEnabled ? 1 : 0;
+    missCount = 0;
+  } else if (settings.cameraIds.length() == 0) {
     currentState = 0;
     missCount = 0;
   } else if (settings.bluetoothMacs.length() == 0) {

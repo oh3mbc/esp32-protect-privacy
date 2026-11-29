@@ -53,6 +53,10 @@ After connecting to Wi-Fi, the ESP32 prints its settings URL in the serial monit
 
 To reset the unit, hold the board's **BOOT** button (GPIO 0 on the NodeMCU-32S) for at least five seconds. The ESP32 first clears privacy zones and restores microphone volume on selected or pending Protect cameras, then clears its saved NVS settings (including Wi-Fi, Protect credentials, cameras, and monitored Bluetooth devices) and restarts into the open Wi-Fi setup access point. If Protect cannot be reached to clear a configured camera, the reset is aborted and the saved IDs are retained; check the serial log and retry when Protect is reachable.
 
+## Manual Privacy Toggle
+
+Double-click the board's **BOOT** button (GPIO 0) to enable privacy manually. Double-click it again to disable privacy. A successful manual toggle overrides automatic Bluetooth presence control until the next manual double-click or device restart.
+
 ## Security Notes
 
 - Site-specific Wi-Fi and Protect credentials are not compiled into the firmware; settings entered through the web page are stored in ESP32 NVS.
