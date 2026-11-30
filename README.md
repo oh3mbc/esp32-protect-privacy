@@ -1,23 +1,23 @@
 # ESP32 UniFi Protect Bluetooth Privacy Toggle
 
-Automatically enables and disables **Full-Screen Privacy Mode** (full-frame blackout + microphone mute) on UniFi Protect cameras based on the proximity of selected Classic Bluetooth devices.
+Automatically enables and disables **Full-Screen Privacy Mode** (full-frame blackout + microphone mute) on UniFi Protect cameras based on the proximity of selected Classic Bluetooth devices and BLE advertisers.
 
 Designed for remote sites (such as a caravan, camper, or cabin) linked to a home UniFi Protect console over **Ubiquiti Site Magic SD-WAN**, running on an **ESP32 (`NodeMCU-32S` / `ESP32-WROOM-32`)** with zero SD cards or companion phone apps required.
 
 ## How It Works
 
-1. **Classic Bluetooth Proximity:** The ESP32 repeatedly runs a Classic Bluetooth inquiry and matches discovered devices against configured MAC addresses. A new inquiry starts 5 seconds after the previous one ends. No pairing or background mobile app is needed.
+1. **Bluetooth Proximity:** The ESP32 can scan for configured Classic Bluetooth devices and BLE advertisers. Classic devices must respond to inquiry; BLE devices must advertise a stable address. No pairing or background mobile app is needed.
 2. **Hysteresis:**
    - **Arrival (1 hit):** Enables full-screen privacy when any selected device is detected nearby and turns on the onboard blue LED (`GPIO 2`).
-   - **Departure (4 consecutive misses / typically ~60s, up to ~100s if inquiries time out):** Disables privacy mode and restores normal recording and audio once all selected devices leave range.
+   - **Departure (4 consecutive misses):** Disables privacy mode and restores normal recording and audio once all selected devices are missed by their respective scans.
 3. **Direct UniFi Protect API over SD-WAN:** Authenticates locally against the UniFi OS console (`/api/auth/login`) and patches the camera's `privacyZones` and `micVolume` (`/proxy/protect/api/cameras/<CAMERA_ID>`).
 4. **Resilience:** Includes a 30-second Wi-Fi startup timeout (restarting cleanly if the router boots slowly after a power cut) and a 30-second hardware watchdog (`esp_task_wdt`).
 
 ## Hardware Requirements
 
-- **Original ESP32 board** with Classic Bluetooth + Wi-Fi (e.g., `NodeMCU-32S`, `ESP32S`, `ESP32-WROOM-32`, `ESP32-DevKitC`).
+- **Original ESP32 board** with Classic Bluetooth, BLE, and Wi-Fi (e.g., `NodeMCU-32S`, `ESP32S`, `ESP32-WROOM-32`, `ESP32-DevKitC`).
   > **Note:** BLE-only chips such as `ESP32-S3` or `ESP32-C3` do **not** support Classic Bluetooth remote name queries.
-- One or more **Classic Bluetooth devices** with static Bluetooth MAC addresses (for example, a smartphone or laptop).
+- One or more **Classic Bluetooth devices** with static Bluetooth MAC addresses and/or BLE advertisers with stable Bluetooth addresses (for example, a BLE sensor or beacon).
 - **UniFi Protect console** reachable over local LAN or Site Magic SD-WAN.
 
 ## UniFi Protect Prerequisites
@@ -40,7 +40,7 @@ Designed for remote sites (such as a caravan, camper, or cabin) linked to a home
 
 If no Wi-Fi settings are saved, the ESP32 starts an open setup access point. The serial monitor prints its network name. Connect to that network, open `http://192.168.4.1/`, scan available Wi-Fi networks, select one (or enter its name), enter its password, and save. The ESP32 stores the credentials in NVS and restarts into normal operation. Leave the password blank only for an open Wi-Fi network. Because the setup AP is open and its page is not encrypted, use it only in a trusted location and configure it promptly.
 
-After connecting to Wi-Fi, the ESP32 prints its settings URL in the serial monitor, for example `http://192.168.1.50/`. Open that address from a device on the same trusted LAN to edit the Wi-Fi SSID/password, Protect host and account, selected cameras, and monitored Bluetooth devices. Use **Scan available Wi-Fi networks** to find and select a network; its name fills the SSID field before you save. Camera and Bluetooth selections are optional; leave both empty to save only Wi-Fi and Protect settings. The page requests Protect's bootstrap data and provides camera checkboxes; select discovered cameras to apply privacy mode to them. If Protect camera discovery fails, check the Protect connection and reload the page; camera IDs cannot be entered manually. Use **Scan nearby Bluetooth devices** to discover and select the devices to monitor; Bluetooth MAC addresses cannot be entered manually. Devices must be visible to the scan to add them. Saved Bluetooth selections are shown with their remembered names and MAC addresses when available. The selected MAC addresses and discovered device names are stored in ESP32 NVS and remain available after restart. To remember a name for a device saved by older firmware, scan while it is discoverable and save the settings once. Privacy is enabled when any selected device is detected and disabled after all selected devices miss four consecutive checks.
+After connecting to Wi-Fi, the ESP32 prints its settings URL in the serial monitor, for example `http://192.168.1.50/`. Open that address from a device on the same trusted LAN to edit the Wi-Fi SSID/password, Protect host and account, selected cameras, and monitored Bluetooth devices. Use **Scan available Wi-Fi networks** to find and select a network; its name fills the SSID field before you save. Camera and Bluetooth selections are optional; leave both empty to save only Wi-Fi and Protect settings. The page requests Protect's bootstrap data and provides camera checkboxes; select discovered cameras to apply privacy mode to them. If Protect camera discovery fails, check the Protect connection and reload the page; camera IDs cannot be entered manually. Use **Scan nearby Bluetooth devices** for Classic Bluetooth and **Scan nearby BLE devices** for BLE advertisers; BLE results include signal strength to help identify devices. The shared **Hide scan results without a name** option filters unnamed entries from both scans. Devices must respond to the relevant scan to be added. Saved selections and remembered device names are stored in ESP32 NVS and remain available after restart. Detection messages in the serial monitor include a device name when one is available. BLE devices that rotate their Bluetooth addresses may not be reliably identifiable. Privacy is enabled when any selected Classic Bluetooth or BLE device is detected and disabled after all selected devices miss four consecutive checks.
 
 - Deselecting a camera clears its privacy zones and restores its microphone volume. If Protect is unavailable, the cleanup is saved and retried after restart.
 - The settings portal initially uses `admin` / `admin`. After saving Protect credentials, those credentials are also used to sign in to the portal.
@@ -51,7 +51,7 @@ After connecting to Wi-Fi, the ESP32 prints its settings URL in the serial monit
 
 ## Factory Reset
 
-To reset the unit, hold the board's **BOOT** button (GPIO 0 on the NodeMCU-32S) for at least five seconds. The ESP32 first clears privacy zones and restores microphone volume on selected or pending Protect cameras, then clears its saved NVS settings (including Wi-Fi, Protect credentials, cameras, and monitored Bluetooth devices) and restarts into the open Wi-Fi setup access point. If Protect cannot be reached to clear a configured camera, the reset is aborted and the saved IDs are retained; check the serial log and retry when Protect is reachable.
+To reset the unit, hold the board's **BOOT** button (GPIO 0 on the NodeMCU-32S) for at least five seconds. The ESP32 first clears privacy zones and restores microphone volume on selected or pending Protect cameras, then clears its saved NVS settings (including Wi-Fi, Protect credentials, cameras, and monitored Classic Bluetooth and BLE devices) and restarts into the open Wi-Fi setup access point. If Protect cannot be reached to clear a configured camera, the reset is aborted and the saved IDs are retained; check the serial log and retry when Protect is reachable.
 
 ## Manual Privacy Toggle
 
