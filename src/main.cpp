@@ -4,6 +4,7 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
+#include "ping/ping_sock.h"
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_gap_bt_api.h"
@@ -46,6 +47,7 @@ struct RuntimeSettings {
   String bluetoothDeviceNames[MAX_BT_DEVICES];
   String bleMacs;
   String bleDeviceNames[MAX_BLE_DEVICES];
+  String pingHost;
   bool hideUnnamedDevices;
 };
 
@@ -63,6 +65,9 @@ volatile bool bleScanDone = false;
 volatile bool bleScanFailed = false;
 volatile bool bleScanParamsReady = false;
 esp_ble_scan_params_t bleScanParams = {};
+volatile bool presencePingFinished = false;
+volatile uint32_t presencePingReplyCount = 0;
+bool presencePingResponded = false;
 bool bluetoothReady = false;
 bool bleReady = false;
 bool wifiSetupAccessPoint = false;
@@ -71,7 +76,9 @@ String wifiSetupSsid;
 const int STATUS_LED_PIN              = 2;     // Onboard blue LED
 const int FACTORY_RESET_BUTTON_PIN    = 0;     // BOOT button on NodeMCU-32S
 const unsigned long CHECK_INTERVAL_MS = 5000; // 5 seconds between inquiries
-const int AWAY_THRESHOLD              = 4;    // 4 misses (~60-100s) -> privacy OFF
+const unsigned long NO_DEVICE_CHECK_INTERVAL_MS = 2000;
+const unsigned long RESPONDED_CHECK_INTERVAL_MS = 30000;
+const int AWAY_THRESHOLD              = 4;    // 4 consecutive misses -> privacy OFF
 const unsigned long FACTORY_RESET_HOLD_MS = 5000;
 const unsigned long BOOT_DOUBLE_CLICK_MS = 500;
 
@@ -100,6 +107,16 @@ String cameraIdsNotIn(const String& candidates, const String& retainedIds);
 bool setCameraPrivacy(const String& cameraIds, bool enable);
 bool setFullPrivacy(bool enable);
 bool processPendingCameraUnblocks();
+
+void presencePingSuccessCallback(esp_ping_handle_t, void*) {
+  presencePingReplyCount = presencePingReplyCount + 1;
+}
+
+void presencePingTimeoutCallback(esp_ping_handle_t, void*) {}
+
+void presencePingEndCallback(esp_ping_handle_t, void*) {
+  presencePingFinished = true;
+}
 
 class BluetoothPauseGuard {
  public:
@@ -341,6 +358,7 @@ void loadSettings() {
     ? preferences.getString("wifi_ssid") : "";
   settings.wifiPass = preferences.isKey("wifi_pass")
     ? preferences.getString("wifi_pass") : "";
+  settings.pingHost = preferences.getString("ping_host");
   settings.protectHost = preferences.isKey("protect_host")
     ? preferences.getString("protect_host") : "";
   settings.protectUser = preferences.isKey("protect_user")
@@ -1356,7 +1374,7 @@ void handleSettingsPage() {
     page += F("<p>Camera list unavailable. Check Protect connectivity and reload to discover cameras.</p>");
   }
   page += F("</div>");
-  page += F("<p>Leave both device lists empty to save settings without proximity monitoring. Presence is detected when any selected device is found.</p>"
+  page += F("<p>Leave the monitored device IP and both device lists empty to save settings without proximity monitoring. Presence is detected when the device responds to ping or any selected Bluetooth device is found.</p>"
             "<label class='filter-option'><input id='hide_unnamed_devices' type='checkbox' name='hide_unnamed' value='1'");
   if (settings.hideUnnamedDevices) page += F(" checked");
   page += F(">Hide scan results without a name (Classic Bluetooth and BLE)</label>"
@@ -1370,6 +1388,16 @@ void handleSettingsPage() {
   page += monitoredBleOptions;
   page += F("</div>"
             "<button type='button' onclick='scanBle()'>Scan nearby BLE devices</button>"
+            "<label class='section-heading'>Monitored device over Wi-Fi (optional)</label>"
+            "<p>Enter the device's reserved IPv4 address. A ping reply counts as device presence, "
+            "like a selected Bluetooth or BLE device. While it replies, all presence checks run "
+            "every 30 seconds. After a missed ping, checks return to 5 seconds; when privacy is "
+            "off and no device is found, the delay between checks is 2 seconds.</p>"
+            "<label for='ping_host'>Device IPv4 address</label>"
+            "<input id='ping_host' name='ping_host' type='text' inputmode='decimal' "
+            "placeholder='192.168.1.50' value='");
+  page += htmlEscape(settings.pingHost);
+  page += F("'>"
             "<script>async function scanWifiNetworks(){const d=document.getElementById('wifi_networks');"
             "d.textContent='Scanning Wi-Fi networks...';"
             "try{const r=await fetch('/wifi-scan');d.innerHTML=await r.text();}"
@@ -1402,6 +1430,7 @@ void handleSaveSettings() {
   if (!authenticateWebRequest()) return;
 
   String wifiSsid = webServer.arg("wifi_ssid");
+  String pingHost = webServer.arg("ping_host");
   String protectHost = webServer.arg("protect_host");
   String protectUser = webServer.arg("protect_user");
   String protectPass = webServer.arg("protect_pass");
@@ -1414,8 +1443,16 @@ void handleSaveSettings() {
   size_t bluetoothDeviceCount = 0;
   size_t bleDeviceCount = 0;
   wifiSsid.trim();
+  pingHost.trim();
   protectHost.trim();
   protectUser.trim();
+
+  IPAddress parsedPingHost;
+  if (pingHost.length() > 0 && !parsedPingHost.fromString(pingHost.c_str())) {
+    webServer.send(400, "text/plain; charset=utf-8",
+                   "Enter a valid IPv4 address for the monitored device.");
+    return;
+  }
 
   for (int i = 0; i < webServer.args(); i++) {
     String argumentName = webServer.argName(i);
@@ -1550,6 +1587,7 @@ void handleSaveSettings() {
   String previousBluetoothMacs = settings.bluetoothMacs;
   String previousBleMacs = settings.bleMacs;
   settings.wifiSsid = wifiSsid;
+  settings.pingHost = pingHost;
   settings.protectHost = protectHost;
   settings.protectUser = protectUser;
   settings.cameraIds = cameraIds;
@@ -1573,6 +1611,9 @@ void handleSaveSettings() {
   }
   preferences.putString("wifi_ssid", settings.wifiSsid);
   preferences.putString("wifi_pass", settings.wifiPass);
+  preferences.putString("ping_host", settings.pingHost);
+  bool pingHostSaved =
+    preferences.getString("ping_host") == settings.pingHost;
   preferences.putString("protect_host", settings.protectHost);
   preferences.putString("protect_user", settings.protectUser);
   preferences.putString("protect_pass", settings.protectPass);
@@ -1660,6 +1701,11 @@ void handleSaveSettings() {
   }
   preferences.end();
 
+  if (!pingHostSaved) {
+    webServer.send(500, "text/plain; charset=utf-8",
+                   "Settings were saved, but the monitored device IP could not be stored.");
+    return;
+  }
   if (!bluetoothNamesSaved) {
     webServer.send(500, "text/plain; charset=utf-8",
                    "Settings saved, but one or more Bluetooth device names could not be saved.");
@@ -2224,6 +2270,84 @@ bool isMonitoredClassicDeviceNearby() {
 }
 
 bool isMonitoredDeviceNearby() {
+  presencePingResponded = false;
+  if (settings.pingHost.length() > 0) {
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("Cannot check monitored device: Wi-Fi is disconnected");
+    } else {
+      IPAddress target;
+      if (!target.fromString(settings.pingHost.c_str())) {
+        Serial.println("Cannot check monitored device: saved IPv4 address is invalid");
+      } else {
+        esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+        config.count = 1;
+        config.interval_ms = 500;
+        config.timeout_ms = 1000;
+        config.target_addr.type = IPADDR_TYPE_V4;
+        IP4_ADDR(ip_2_ip4(&config.target_addr), target[0], target[1],
+                 target[2], target[3]);
+
+        esp_ping_callbacks_t callbacks = {};
+        callbacks.on_ping_success = presencePingSuccessCallback;
+        callbacks.on_ping_timeout = presencePingTimeoutCallback;
+        callbacks.on_ping_end = presencePingEndCallback;
+
+        presencePingFinished = false;
+        presencePingReplyCount = 0;
+        esp_ping_handle_t pingSession = NULL;
+        esp_err_t pingError =
+          esp_ping_new_session(&config, &callbacks, &pingSession);
+        if (pingError != ESP_OK) {
+          Serial.printf("Could not create monitored-device ping session: %d\n",
+                        pingError);
+        } else {
+          pingError = esp_ping_start(pingSession);
+          if (pingError != ESP_OK) {
+            Serial.printf("Could not start monitored-device ping session: %d\n",
+                          pingError);
+            esp_err_t deleteError = esp_ping_delete_session(pingSession);
+            if (deleteError != ESP_OK) {
+              Serial.printf("Could not delete failed presence ping session: %d\n",
+                            deleteError);
+            }
+          } else {
+            const unsigned long waitLimitMs =
+              config.timeout_ms + config.interval_ms + 1000;
+            unsigned long pingStart = millis();
+            while (!presencePingFinished &&
+                   millis() - pingStart < waitLimitMs) {
+              pollFactoryResetButton();
+              resetTaskWatchdogIfSubscribed();
+              delay(10);
+            }
+
+            if (!presencePingFinished) {
+              esp_err_t stopError = esp_ping_stop(pingSession);
+              if (stopError != ESP_OK) {
+                Serial.printf("Could not stop timed-out presence ping: %d\n",
+                              stopError);
+              }
+            }
+            bool deviceResponded = presencePingReplyCount > 0;
+            esp_err_t deleteError = esp_ping_delete_session(pingSession);
+            if (deleteError != ESP_OK) {
+              Serial.printf("Could not delete presence ping session: %d\n",
+                            deleteError);
+            }
+            if (deviceResponded) {
+              presencePingResponded = true;
+              Serial.printf("Monitored device responded to ping: %s\n",
+                            target.toString().c_str());
+              return true;
+            } else if (!presencePingFinished) {
+              Serial.println("Monitored-device ping session timed out");
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (settings.bleMacs.length() > 0 && isMonitoredBleDeviceNearby()) {
     return true;
   }
@@ -2564,13 +2688,15 @@ void loop() {
     }
   }
 
+  unsigned long monitoringIntervalMs = CHECK_INTERVAL_MS;
   if (manualPrivacyOverride) {
     currentState = manualPrivacyEnabled ? 1 : 0;
     missCount = 0;
   } else if (settings.cameraIds.length() == 0) {
     currentState = 0;
     missCount = 0;
-  } else if (settings.bluetoothMacs.length() == 0 &&
+  } else if (settings.pingHost.length() == 0 &&
+             settings.bluetoothMacs.length() == 0 &&
              settings.bleMacs.length() == 0) {
     missCount = AWAY_THRESHOLD;
     if (currentState != 0 && setFullPrivacy(false)) {
@@ -2579,6 +2705,9 @@ void loop() {
     }
   } else {
     bool nearby = isMonitoredDeviceNearby();
+    if (presencePingResponded) {
+      monitoringIntervalMs = RESPONDED_CHECK_INTERVAL_MS;
+    }
     if (nearby) {
       missCount = 0;
       if (currentState != 1) {
@@ -2597,11 +2726,14 @@ void loop() {
           Serial.println("Privacy disabled");
         }
       }
+      if (currentState == 0) {
+        monitoringIntervalMs = NO_DEVICE_CHECK_INTERVAL_MS;
+      }
     }
   }
 
   unsigned long waitStart = millis();
-  while (millis() - waitStart < CHECK_INTERVAL_MS) {
+  while (millis() - waitStart < monitoringIntervalMs) {
     pollFactoryResetButton();
     resetTaskWatchdogIfSubscribed();
     webServer.handleClient();
